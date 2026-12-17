@@ -1,0 +1,13 @@
+[Unit]
+Description=Home internet outage monitor
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/outage-monitor run
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,49 @@
+INTERNET OUTAGE REPORT
+
+Outage:   03.11.2026 14:34:15 - 15:06:16 (32 min 01 s)
+Verdict:  Provider network beyond your router
+          The FRITZ!Box reported its internet connection as up the whole time,
+          but both IPv4 and IPv6 traffic was lost after it. That points at the
+          provider's network or the cable segment, not your equipment.
+
+What the monitor saw (from inside your home network)
+  Router 192.168.178.1    ok the whole time
+  IPv4 internet           down 14:34:15-15:06:16
+  IPv6 internet           down 14:34:15-15:06:16
+  DNS via router          down 14:34:15-15:06:16
+
+What the FRITZ!Box said
+  When the outage was detected: internet Connected, connected for 2 h 43 min, line Up, router running for 2 h 45 min
+  After it was over:            internet Connected, connected for 3 h 15 min, line Up, router running for 3 h 17 min
+
+IPv4 traceroute during the outage (last answer from hop 1, 192.168.178.1)
+  1  192.168.178.1  1.662 ms
+  2  *
+  3  *
+  4  *
+  5  *
+  6  *
+  7  *
+  8  *
+
+Normal IPv4 path (first hops, recorded while the connection worked)
+  1  192.168.178.1  1.247 ms
+  2  *
+  3  203.0.113.24  16.399 ms
+
+IPv6 traceroute during the outage (last answer from hop 1, 2001:db8:1234:5600::1)
+  1  2001:db8:1234:5600::1  1.751 ms
+  2  *
+  3  *
+  4  *
+  5  *
+  6  *
+  7  *
+  8  *
+
+FRITZ!Box events 14:32-15:08
+  03.11.26 15:02:30 DS-Lite internet connection failed: Reason for error: 2, AFTR aftr.example.net cannot be resolved [4 messages since 03.11.26 14:54:35]
+  03.11.26 15:05:30 DS-Lite internet connection failed: Reason for error: 2, AFTR aftr.example.net cannot be resolved
+  (2 device or login events left out here; they're in the local files)
+
+Monitor: outage-monitor. History: 'outage-monitor summary'; files in /var/lib/outage-monitor

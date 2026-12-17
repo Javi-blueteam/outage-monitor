@@ -1,0 +1,12 @@
+# Python
+__pycache__/
+*.pyc
+venv/
+.venv/
+
+# Real settings and data never belong in the repository
+outage-monitor.env
+.env
+incidents.log
+incidents.jsonl
+fritzbox-events.log

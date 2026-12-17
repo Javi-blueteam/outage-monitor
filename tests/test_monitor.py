@@ -1,0 +1,224 @@
+"""Simulated outages against outage_monitor.py with all network access mocked.
+
+Run:  python3 tests/test_monitor.py
+"""
+import importlib.util
+import json
+import os
+import sys
+import tempfile
+from datetime import datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+MODULE = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parent.parent / "outage_monitor.py"
+TZ = ZoneInfo("Europe/Berlin")
+
+
+def load(data_dir):
+    os.environ["OUTAGE_MONITOR_CONFIG"] = "/nonexistent.env"
+    os.environ["DATA_DIR"] = str(data_dir)
+    os.environ["HC_PING_URL"] = "https://hc-ping.com/test"
+    os.environ["FRITZ_USER"] = "outagemon"
+    os.environ["FRITZ_PASSWORD"] = "secret"
+    spec = importlib.util.spec_from_file_location("om", MODULE)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mod.TZ = TZ
+    return mod
+
+
+class World:
+    """Scripted network state plus a fake clock."""
+
+    def __init__(self, mod, start):
+        self.mod = mod
+        self.t = start
+        self.m = 1000.0
+        self.state = {"router": True, "ipv4": True, "ipv6": True, "dns": True}
+        self.hc_calls = []
+        self.router_boot = start - timedelta(days=3)
+        self.conn_since = start - timedelta(hours=1)
+        self.router_connected = True
+        self.events = [(start - timedelta(hours=2), "17.12.26 10:39:00 Internet connection established successfully.")]
+        mod.now = lambda: self.t
+        mod.mono = lambda: self.m
+        mod.ping = lambda host, family="": self.state["router"] if host == "192.168.178.1" else False
+        mod.any_reachable = lambda targets, fam: self.state["router"] and self.state["ipv4" if fam == "4" else "ipv6"]
+        mod.dns_works = lambda server, domain: self.state["router"] and self.state["dns"]
+        mod.traceroute = lambda target, fam: (
+            f"traceroute to {target} ({target}), 8 hops max\n 1  192.168.178.1  0.5 ms\n 2  *\n 3  *"
+            if not self.state["ipv4" if fam == "4" else "ipv6"]
+            else f"traceroute to {target}\n 1  192.168.178.1  0.5 ms\n 2  10.20.30.1  8.1 ms\n 3  84.116.1.1  9.0 ms"
+        )
+        mod.hc_ping = self.hc_ping
+
+    def hc_ping(self, url, body=None):
+        ok = self.state["router"] and self.state["ipv4"] and self.state["dns"]
+        self.hc_calls.append((self.t, body is not None, ok))
+        return ok
+
+    def patch_fritz(self, monitor):
+        world = self
+
+        def snapshot():
+            if not world.state["router"]:
+                return {"time": world.t.isoformat(), "error": "FRITZ!Box not reachable (ConnectionError)"}
+            return {
+                "time": world.t.isoformat(),
+                "device_uptime": int((world.t - world.router_boot).total_seconds()),
+                "connection_status": "Connected" if world.router_connected else "Disconnected",
+                "connection_uptime": int((world.t - world.conn_since).total_seconds()),
+                "link": "Up",
+            }
+
+        def events():
+            if not world.state["router"]:
+                raise OSError("unreachable")
+            return list(reversed(world.events))  # newest first, like the box
+
+        monitor.fritz.snapshot = snapshot
+        monitor.fritz.events = events
+
+    def run(self, monitor, seconds):
+        for _ in range(int(seconds // 10)):
+            monitor.tick()
+            self.t += timedelta(seconds=10)
+            self.m += 10
+
+
+def scenario(name, setup):
+    data_dir = Path(tempfile.mkdtemp())
+    mod = load(data_dir)
+    start = datetime(2026, 12, 17, 12, 30, tzinfo=TZ)
+    world = World(mod, start)
+    cfg = mod.Config()
+    monitor = mod.Monitor(cfg)
+    world.patch_fritz(monitor)
+    setup(world, monitor)
+    records = []
+    path = data_dir / "incidents.jsonl"
+    if path.exists():
+        records = [json.loads(l) for l in path.read_text().splitlines()]
+    print(f"\n===== {name}: {len(records)} incident(s) =====")
+    for r in records:
+        print(f"  {r['start']} -> {r['end']}  {r['duration_s']} s  verdict: {r['verdict']}")
+    return mod, world, monitor, records, data_dir
+
+
+def provider_outage(world, monitor):
+    world.run(monitor, 300)  # healthy 5 min
+    world.state.update(ipv4=False, ipv6=False, dns=False)
+    world.run(monitor, 1200)  # 20 min down
+    world.events.append((world.t - timedelta(seconds=300), "17.12.26 12:49:19 Network device: PC-192-168-178-20, MAC: 02:00:00:00:00:01 connected to the FRITZ!Box."))
+    world.events.append((world.t - timedelta(seconds=17), "17.12.26 12:54:43 DNS disruption detected; name resolution will now take place via public DNS servers."))
+    world.state.update(ipv4=True, ipv6=True, dns=True)
+    world.run(monitor, 300)
+
+
+def dslite_outage(world, monitor):
+    world.run(monitor, 120)
+    world.state.update(ipv4=False, dns=False)
+    world.run(monitor, 600)
+    world.state.update(ipv4=True, dns=True)
+    world.run(monitor, 120)
+
+
+def router_reboot(world, monitor):
+    world.run(monitor, 120)
+    world.state.update(router=False, ipv4=False, ipv6=False, dns=False)
+    world.run(monitor, 200)
+    world.router_boot = world.t
+    world.events.append((world.t + timedelta(seconds=5), "17.12.26 12:35:25 FRITZ!Box started"))
+    world.run(monitor, 30)
+    world.state.update(router=True)
+    world.run(monitor, 60)
+    world.conn_since = world.t
+    world.events.append((world.t, "17.12.26 12:37:05 Internet connection established successfully. IPv4 is used over DS-Lite."))
+    world.state.update(ipv4=True, ipv6=True, dns=True)
+    world.run(monitor, 120)
+
+
+def line_drop(world, monitor):
+    world.run(monitor, 120)
+    world.state.update(ipv4=False, ipv6=False, dns=False)
+    world.router_connected = False
+    world.run(monitor, 180)
+    world.router_connected = True
+    world.conn_since = world.t
+    world.state.update(ipv4=True, ipv6=True, dns=True)
+    world.run(monitor, 120)
+
+
+def dns_only(world, monitor):
+    world.run(monitor, 120)
+    world.state.update(dns=False)
+    world.run(monitor, 240)
+    world.state.update(dns=True)
+    world.run(monitor, 120)
+
+
+def short_blip(world, monitor):
+    world.run(monitor, 120)
+    world.state.update(ipv4=False)
+    world.run(monitor, 20)
+    world.state.update(ipv4=True)
+    world.run(monitor, 120)
+
+
+def flapping(world, monitor):
+    world.run(monitor, 120)
+    world.state.update(ipv4=False, ipv6=False, dns=False)
+    world.run(monitor, 120)
+    world.state.update(ipv4=True, ipv6=True, dns=True)
+    world.run(monitor, 10)  # back for one round only
+    world.state.update(ipv4=False, ipv6=False, dns=False)
+    world.run(monitor, 240)
+    world.state.update(ipv4=True, ipv6=True, dns=True)
+    world.run(monitor, 120)
+
+
+if __name__ == "__main__":
+    mod, world, monitor, recs, data_dir = scenario("provider outage", provider_outage)
+    assert len(recs) == 1 and recs[0]["verdict"] == "Provider network beyond your router", recs
+    print("\n--- report as sent to healthchecks ---")
+    print((data_dir / "incidents.log").read_text().split("=" * 78)[0])
+    # heartbeat behaviour: no pings during the outage, first ping afterwards carries the report
+    start = datetime(2026, 12, 17, 12, 35, tzinfo=TZ)
+    during = [c for c in world.hc_calls if start + timedelta(seconds=40) <= c[0] <= start + timedelta(minutes=20)]
+    assert not during, f"pinged during the outage: {during}"
+    body_calls = [c for c in world.hc_calls if c[1]]
+    assert len(body_calls) == 1 and body_calls[0][2], body_calls
+    after = [c for c in world.hc_calls if c[0] > body_calls[0][0]]
+    gaps = [(b[0] - a[0]).total_seconds() for a, b in zip(after, after[1:])]
+    assert all(g == 60 for g in gaps), gaps
+    print("heartbeat checks passed:", len(world.hc_calls), "pings, report ping at", body_calls[0][0].time())
+
+    _, _, _, recs, _ = scenario("DS-Lite gateway", dslite_outage)
+    assert len(recs) == 1 and recs[0]["verdict"] == "Provider's DS-Lite gateway (IPv4 only)", recs
+
+    _, _, _, recs, d = scenario("router reboot", router_reboot)
+    assert len(recs) == 1 and recs[0]["verdict"] == "FRITZ!Box restarted", recs
+    print("  events in report:", recs[0]["events"])
+    assert any("FRITZ!Box started" in e for e in recs[0]["events"])
+    archived = (d / "fritzbox-events.log").read_text().splitlines()
+    print("  archive:", archived)
+
+    _, _, _, recs, _ = scenario("line drop / reconnect", line_drop)
+    assert len(recs) == 1 and recs[0]["verdict"] == "Internet connection dropped (line or provider)", recs
+
+    _, _, _, recs, _ = scenario("DNS only", dns_only)
+    assert len(recs) == 1 and recs[0]["verdict"] == "DNS only", recs
+
+    _, _, _, recs, _ = scenario("20 s blip", short_blip)
+    assert len(recs) == 0, recs
+
+    _, _, _, recs, _ = scenario("flapping (back for 10 s)", flapping)
+    assert len(recs) == 1, recs
+    print("  intervals:", recs[0]["intervals"]["ipv4"])
+
+    # summary command on the provider-outage data
+    print("\n--- summary ---")
+    mod.now = lambda: datetime(2026, 12, 17, 13, 30, tzinfo=TZ)
+    mod.run_summary(mod.Config(), 30)
+    print("\nALL SCENARIOS PASSED")
