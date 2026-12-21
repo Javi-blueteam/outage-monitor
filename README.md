@@ -13,6 +13,7 @@ It was built for a FRITZ!Box on a DS-Lite cable connection, where the router's e
 - **Emails you a cause report** when the connection is back, inside the "back up" email.
 - **Asks the FRITZ!Box what it saw** (connection status, uptime, event log) over TR-064, and archives the router's event log so a restart can't erase it.
 - **Keeps a history:** `outage-monitor summary` lists every outage with its duration, cause and your overall availability.
+- **Can restart the FRITZ!Box for you (optional):** when the router says it's online but nothing gets through for a set time, the monitor restarts it, with limits so it can't restart in a loop.
 - **Small:** one Python file and about 40 MB of RAM. No open ports or port forwarding, so it works on DS-Lite and other setups without a public IPv4 address.
 
 ## How it works
@@ -72,6 +73,7 @@ The full report also has traceroutes and the router's events: see [docs/example-
 | Provider network beyond your router | The router stayed connected, but IPv4 and IPv6 both failed after it |
 | Provider side: IPv4 lost beyond your router | As above, but IPv6 wasn't available to test |
 | IPv6 only / DNS only | Only that part failed |
+| ..., fixed by router restart | What had failed before a restart (manual or automatic) ended the outage. The router reported its connection as up, so the connection was stuck rather than cut: the cause is on the provider's side or in the router's software |
 
 The verdict is a best guess from what's visible inside your home. Your provider can confirm it from their side, and the report gives them exact times to check.
 
@@ -114,7 +116,7 @@ As root on that machine:
 
 ```bash
 apt update && apt install -y git
-git clone https://github.com/Javi-blueteam/outage-monitor.git
+git clone https://github.com/<your-username>/outage-monitor.git
 cd outage-monitor
 bash install.sh
 nano /etc/outage-monitor.env          # Ping URL, router login, time zone
@@ -134,13 +136,32 @@ nft add chain ip outagetest out '{ type filter hook output priority 0; }'
 nft add rule ip outagetest out ip daddr != 192.168.178.0/24 drop
 ```
 
-Replace `192.168.178.0/24` with your home network's range if it's different. After about 4 minutes you get the "down" email. Then lift the block:
+Replace `192.168.178.0/24` with your home network's range if it's different. After about 4 minutes you get the "down" email. Then lift the block (within your `AUTO_REBOOT_AFTER` time if you turned on the automatic restart, or the router will really restart):
 
 ```bash
 nft delete table ip outagetest
 ```
 
 About 30 seconds later the "back up" email arrives with a report, usually "Provider's DS-Lite gateway (IPv4 only)" or "Provider side", since only IPv4 was cut. To remove the test from your history, run `sed -i '$ d' /var/lib/outage-monitor/incidents.jsonl`.
+
+## Automatic router restart (optional)
+
+Some outages look like this: the FRITZ!Box says it's connected and the line is up, but nothing gets through, and only a restart brings the internet back. A restart rebuilds the router's whole connection to the provider at once, which clears a stuck connection on either side.
+
+Set `AUTO_REBOOT_AFTER=15` and the monitor restarts the FRITZ!Box over TR-064 when **all** of these are true:
+
+- The outage has lasted 15 minutes.
+- The router is reachable and reports its line as up and its internet connection as connected, but IPv4 traffic doesn't get through.
+- It hasn't restarted the router during this outage yet. That's one restart per outage at most.
+- The router has been running for at least `AUTO_REBOOT_MIN_UPTIME` minutes (30).
+- There were fewer than `AUTO_REBOOT_MAX_PER_DAY` automatic restarts (3) in the last 24 hours.
+
+If the router itself reports its line or connection as down, the monitor doesn't restart it, because a restart rarely helps then. Before restarting, it saves the router's event log, which a restart erases. The report says when the restart happened and how long the internet took to come back. `outage-monitor summary` counts the restarts, so after a few weeks you can see whether they actually help.
+
+Things to know before turning it on:
+- Your whole home network (Wi-Fi, LAN, phones) is down for about 3 minutes while the router restarts.
+- A restart also erases the router's internal diagnostics. If you want to send them to FRITZ! support, save the support data at `http://fritz.box/support.lua` during an outage, before the restart. Set a longer delay, for example 20 minutes, to give yourself time.
+- The monitor's FRITZ!Box user needs the "FRITZ!Box Settings" permission, which it already needs for the event log.
 
 ## Configuration
 
@@ -162,6 +183,9 @@ All settings are in `/etc/outage-monitor.env`.
 | `EVENT_ARCHIVE_INTERVAL` | `600` | Seconds between saves of the router's event log |
 | `DATA_DIR` | `/var/lib/outage-monitor` | Where history and reports are stored |
 | `REPORT_HIDE_EVENTS` | device and login events | Regular expression for router events left out of the email |
+| `AUTO_REBOOT_AFTER` | `0` (off) | Minutes an outage must last before the FRITZ!Box is restarted (at least 5) |
+| `AUTO_REBOOT_MAX_PER_DAY` | `3` | Most automatic restarts in 24 hours |
+| `AUTO_REBOOT_MIN_UPTIME` | `30` | Minutes the router must have been running before it's restarted again |
 
 ## Usage
 
@@ -183,10 +207,11 @@ Files in `/var/lib/outage-monitor/`:
 - **What stays local:** router events about your devices and logins (names, MAC and IP addresses) are left out of the emailed report and kept only on the monitor's machine.
 - **Passwords:** the router password is in `/etc/outage-monitor.env`, readable by root only. Use a dedicated FRITZ!Box user so you can revoke it any time.
 - **Root:** the service runs as root. Run it in a container or machine that does nothing else.
-- **Your router:** the monitor never changes anything on it. It only reads status and the event log.
+- **Your router:** the monitor never changes anything on it. It reads status and the event log, and restarts the router only if you turn on the automatic restart.
 
 ## Limitations
 
+- The automatic restart has been tested with simulated outages. Watch `journalctl -u outage-monitor` the first few times it triggers.
 - The monitor sees your connection from one machine. If that machine's cable or switch fails, it reports "Router or home network not responding".
 - A "down" email followed by a "back up" email **without** a report means the monitor itself was offline (container, host or power), not necessarily your internet.
 - Router details need a FRITZ!Box. Other routers get basic mode.

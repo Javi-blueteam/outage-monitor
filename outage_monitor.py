@@ -33,7 +33,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 CONFIG_PATH =Path(os.environ.get("OUTAGE_MONITOR_CONFIG", "/etc/outage-monitor.env"))
 
@@ -51,6 +51,10 @@ DEFAULTS = {
     "RECOVER_ROUNDS": "3",
     "HEARTBEAT_INTERVAL": "60",
     "EVENT_ARCHIVE_INTERVAL": "600",
+    # Optional automatic FRITZ!Box restart (0 = off). See the README before turning it on.
+    "AUTO_REBOOT_AFTER": "0",        # minutes an outage must last
+    "AUTO_REBOOT_MAX_PER_DAY": "3",  # at most this many automatic restarts in 24 hours
+    "AUTO_REBOOT_MIN_UPTIME": "30",  # minutes the router must have been running
     "DATA_DIR": "/var/lib/outage-monitor",
     "TIMEZONE": "",  # empty: use the system's time zone
     # Router events that say nothing about the internet connection and would put your
@@ -169,6 +173,10 @@ class Config:
         self.recover_rounds = int(values["RECOVER_ROUNDS"])
         self.heartbeat_interval = float(values["HEARTBEAT_INTERVAL"])
         self.archive_interval = float(values["EVENT_ARCHIVE_INTERVAL"])
+        after = float(values["AUTO_REBOOT_AFTER"] or 0)
+        self.auto_reboot_after = 0.0 if after <= 0 else max(5.0, after)  # never sooner than 5 min
+        self.auto_reboot_max = int(values["AUTO_REBOOT_MAX_PER_DAY"] or 0)
+        self.auto_reboot_min_uptime = float(values["AUTO_REBOOT_MIN_UPTIME"] or 0)
         self.data_dir = Path(values["DATA_DIR"])
         self.timezone = values["TIMEZONE"].strip() or system_timezone()
         hide = values["REPORT_HIDE_EVENTS"].strip()
@@ -322,6 +330,10 @@ class Fritz:
             snap["error"] = "; ".join(errors)
         return snap
 
+    def reboot(self) -> None:
+        """Restart the FRITZ!Box (TR-064 DeviceConfig:Reboot)."""
+        self._call(("DeviceConfig1",), "Reboot")
+
     def events(self) -> list[tuple[datetime | None, str]]:
         """The router's event log as (time, 'dd.mm.yy hh:mm:ss message') pairs."""
         from fritzconnection.lib.fritzstatus import FritzStatus
@@ -341,12 +353,36 @@ class Fritz:
         return result
 
 
+EVENT_LINE = re.compile(r"^(\d{2}\.\d{2}\.\d{2}) (\d{2}:\d{2}:\d{2}) ")
+
+
+def event_time(line: str) -> datetime | None:
+    match = EVENT_LINE.match(line)
+    if not match:
+        return None
+    try:
+        return datetime.strptime(f"{match.group(1)} {match.group(2)}", "%d.%m.%y %H:%M:%S").replace(tzinfo=TZ)
+    except ValueError:
+        return None
+
+
 class EventArchive:
     """Keeps every FRITZ!Box event ever seen, so a router restart can't erase them."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
-        self.known = set(path.read_text(encoding="utf-8").splitlines()) if path.exists() else set()
+        self.lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+        self.known = set(self.lines)
+
+    def between(self, low: datetime, high: datetime) -> list[str]:
+        """Archived events from low to high, oldest first."""
+        found = []
+        for line in self.lines:
+            stamp = event_time(line)
+            if stamp and low <= stamp <= high:
+                found.append((stamp, line))
+        found.sort(key=lambda item: item[0])
+        return [line for _, line in found]
 
     def add(self, events) -> int:
         oldest_first = sorted(events, key=lambda e: e[0] or datetime.min.replace(tzinfo=TZ))
@@ -355,6 +391,7 @@ class EventArchive:
             if line not in self.known:
                 new.append(line)
                 self.known.add(line)
+                self.lines.append(line)
         if new:
             with self.path.open("a", encoding="utf-8") as handle:
                 handle.write("\n".join(new) + "\n")
@@ -365,8 +402,75 @@ class EventArchive:
 # diagnosis and report
 # --------------------------------------------------------------------------
 
+def restart_during(inc: dict, at: datetime | None = None) -> datetime | None:
+    """If the router restarted in the middle of an outage it didn't cause, when that happened."""
+    if inc.get("reboot_at"):
+        return inc["reboot_at"]
+    router = inc["intervals"]["router"]
+    if not router or (router[0][0] - inc["start"]).total_seconds() <= 60:
+        return None  # the router was down from the start: it's part of the cause
+    went_down = router[0][0]
+    s1 = inc.get("snapshot_end") or {}
+    if "device_uptime" in s1:
+        since = ((at or now()) - went_down).total_seconds()
+        if s1["device_uptime"] > since + 120:
+            return None  # unreachable for a while, but it didn't restart
+    return went_down
+
+
+def _diagnose_restart(inc: dict, restart: datetime) -> tuple[str, str]:
+    """An outage that a router restart ended: judge it by what had failed before the restart."""
+    s0 = inc.get("snapshot_start") or {}
+    down = {
+        c: c != "router" and any(began < restart for began, _ in inc["intervals"][c])
+        for c in COMPONENTS
+    }
+    reconnected = s0.get("connection_status", "Connected") != "Connected" or s0.get("link", "Up") != "Up"
+    stayed = (
+        "The FRITZ!Box reported its internet connection as up"
+        if "connection_status" in s0
+        else "The FRITZ!Box's own status couldn't be read"
+    )
+    ipv6_tested = bool(inc.get("ipv6_available"))
+    stuck = True
+    if reconnected:
+        title, seen = "Internet connection dropped", "The FRITZ!Box itself had lost its internet connection."
+        stuck = False
+    elif down["ipv4"] and ipv6_tested and not down["ipv6"]:
+        title = "DS-Lite tunnel (IPv4) stuck"
+        seen = f"{stayed}, and IPv6 kept working; only IPv4, which runs through the provider's DS-Lite tunnel, failed."
+    elif down["ipv4"] and down["ipv6"]:
+        title = "Connection stuck beyond your router"
+        seen = f"{stayed}, but IPv4 and IPv6 traffic was lost after it."
+    elif down["ipv4"]:
+        title = "IPv4 stuck beyond your router"
+        seen = f"{stayed}, but IPv4 traffic was lost after it (IPv6 wasn't tested)."
+    elif down["ipv6"]:
+        title, seen = "IPv6 only", "Only IPv6 failed."
+    elif down["dns"]:
+        title, seen = "DNS only", "Only name lookups through the FRITZ!Box failed."
+    else:
+        title, seen = "Unclear", "The checks failed only briefly and inconsistently."
+        stuck = False
+    how = " automatically" if inc.get("reboot_at") else ""
+    back = fmt_duration((inc["end"] - restart).total_seconds())
+    explanation = (
+        f"{seen} The outage ended after the FRITZ!Box was restarted{how} at {restart:%H:%M}, "
+        f"and the internet was back {back} later."
+    )
+    if stuck:
+        explanation += (
+            " A restart rebuilds the router's whole connection to the provider, so the connection was "
+            "stuck rather than cut: the cause is either on the provider's side or in the router's software."
+        )
+    return f"{title}, fixed by router restart", explanation
+
+
 def diagnose(inc: dict, at: datetime | None = None) -> tuple[str, str]:
     at = at or now()
+    restart = restart_during(inc, at)
+    if restart is not None:
+        return _diagnose_restart(inc, restart)
     down = {c: bool(inc["intervals"][c]) for c in COMPONENTS}
     s0 = inc.get("snapshot_start") or {}
     s1 = inc.get("snapshot_end") or {}
@@ -499,8 +603,13 @@ def build_report(inc: dict, cfg: Config, baseline: str | None = None) -> str:
         "",
         "What the FRITZ!Box said",
         f"  When the outage was detected: {describe_snapshot(inc.get('snapshot_start'))}",
-        f"  After it was over:            {describe_snapshot(inc.get('snapshot_end'))}",
     ]
+    if inc.get("reboot_at"):
+        out.append(f"  Before the automatic restart: {describe_snapshot(inc.get('snapshot_before_reboot'))}")
+        out.append(f"  Restarted automatically at {inc['reboot_at']:%H:%M:%S}")
+    elif inc.get("reboot_skip_reason"):
+        out.append(f"  Not restarted automatically: {inc['reboot_skip_reason']}")
+    out.append(f"  After it was over:            {describe_snapshot(inc.get('snapshot_end'))}")
 
     for key, label in (("trace4", "IPv4"), ("trace6", "IPv6")):
         trace = inc.get(key)
@@ -615,6 +724,7 @@ class Monitor:
                 self.close_incident(self.first_ok or t)
             elif not healthy:
                 self.add_traces(state)
+                self.maybe_auto_reboot(state)
 
         self.maybe_heartbeat(healthy)
         self.maybe_archive(state["router"] == "ok")
@@ -634,6 +744,7 @@ class Monitor:
             "snapshot_start": self.fritz.snapshot(),
             "trace4": None,
             "trace6": None,
+            "reboot_at": None,
         }
         self.add_traces(state)
 
@@ -651,18 +762,17 @@ class Monitor:
         assert inc is not None
         inc["end"] = end
         inc["snapshot_end"] = self.fritz.snapshot()
-        inc["events"], inc["events_error"] = [], None
+        fetch_error = None
         if self.fritz.enabled:
             try:
-                all_events = self.fritz.events()
-                self.archive.add(all_events)
-                low, high = inc["start"] - timedelta(minutes=2), end + timedelta(minutes=2)
-                window = sorted((ts, line) for ts, line in all_events if ts and low <= ts <= high)
-                inc["events"] = [line for _, line in window]
+                self.archive.add(self.fritz.events())
             except Exception as error:
-                inc["events_error"] = short_error(error)
+                fetch_error = short_error(error)
         else:
-            inc["events_error"] = "no FRITZ!Box login configured"
+            fetch_error = "no FRITZ!Box login configured"
+        # From the local archive, so events from before a router restart are included too
+        inc["events"] = self.archive.between(inc["start"] - timedelta(minutes=2), end + timedelta(minutes=2))
+        inc["events_error"] = None if inc["events"] else fetch_error
 
         inc["verdict"], inc["explanation"] = diagnose(inc)
         report = build_report(inc, self.cfg, self.baseline4)
@@ -684,6 +794,8 @@ class Monitor:
                 for c, ivs in inc["intervals"].items()
             },
             "ipv6_available": inc["ipv6_available"],
+            "auto_reboot_at": inc["reboot_at"].isoformat(timespec="seconds") if inc.get("reboot_at") else None,
+            "snapshot_before_reboot": inc.get("snapshot_before_reboot"),
             "snapshot_start": inc["snapshot_start"],
             "snapshot_end": inc["snapshot_end"],
             "trace4": inc["trace4"],
@@ -693,6 +805,78 @@ class Monitor:
         }
         with (self.cfg.data_dir / "incidents.jsonl").open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+    # automatic router restart ----------------------------------------------
+
+    def recent_reboots(self) -> list[datetime]:
+        path = self.cfg.data_dir / "auto-restarts.log"
+        if not path.exists():
+            return []
+        cutoff = now() - timedelta(hours=24)
+        found = []
+        for line in path.read_text(encoding="utf-8").splitlines():
+            try:
+                stamp = datetime.fromisoformat(line.strip())
+            except ValueError:
+                continue
+            if stamp >= cutoff:
+                found.append(stamp)
+        return found
+
+    def maybe_auto_reboot(self, state: dict[str, str]) -> None:
+        """Restart the FRITZ!Box when it says it's online but nothing gets through.
+
+        Only once per outage, only after AUTO_REBOOT_AFTER minutes, at most
+        AUTO_REBOOT_MAX_PER_DAY times a day, and never shortly after a restart.
+        """
+        cfg, inc = self.cfg, self.incident
+        if cfg.auto_reboot_after <= 0 or not self.fritz.enabled or inc is None:
+            return
+        if inc.get("reboot_at") or inc.get("reboot_tried"):
+            return
+        if state["router"] != "ok" or state["ipv4"] != "down":
+            return
+        running = (now() - inc["start"]).total_seconds()
+        if running < cfg.auto_reboot_after * 60:
+            return
+        if mono() - inc.get("reboot_checked", -1e12) < 60:
+            return  # look at the router at most once a minute
+        inc["reboot_checked"] = mono()
+
+        def skip(reason: str) -> None:
+            if inc.get("reboot_skip_reason") != reason:
+                log(f"Not restarting the FRITZ!Box: {reason}")
+                inc["reboot_skip_reason"] = reason
+
+        recent = self.recent_reboots()
+        if len(recent) >= cfg.auto_reboot_max:
+            return skip(f"already {len(recent)} automatic restart(s) in the last 24 hours")
+        snap = self.fritz.snapshot()
+        if "device_uptime" not in snap:
+            return skip(f"router status unavailable ({snap.get('error', 'unknown error')})")
+        if snap["device_uptime"] < cfg.auto_reboot_min_uptime * 60:
+            return skip(f"the router has only been running for {fmt_duration(snap['device_uptime'])}")
+        if snap.get("link", "Up") != "Up" or snap.get("connection_status", "Connected") != "Connected":
+            return skip("the router itself reports its line or connection as down, so a restart is unlikely to help")
+
+        # A restart erases the router's event log: save it first.
+        try:
+            self.archive.add(self.fritz.events())
+        except Exception as error:
+            log(f"Could not save the FRITZ!Box event log before restarting: {short_error(error)}")
+        inc["snapshot_before_reboot"] = snap
+        inc["reboot_tried"] = True
+        log(f"Restarting the FRITZ!Box automatically: outage running for {fmt_duration(running)}, "
+            "router reports connected but nothing gets through")
+        try:
+            self.fritz.reboot()
+        except Exception as error:
+            log(f"Automatic restart may have failed: {short_error(error)}")
+            inc["reboot_skip_reason"] = f"restart request failed ({short_error(error)})"
+            return
+        inc["reboot_at"] = now()
+        with (cfg.data_dir / "auto-restarts.log").open("a", encoding="utf-8") as handle:
+            handle.write(inc["reboot_at"].isoformat(timespec="seconds") + "\n")
 
     # background chores ----------------------------------------------------
 
@@ -783,6 +967,11 @@ def run_check(cfg: Config) -> int:
     print(f"Config file: {CONFIG_PATH}")
     print(f"  healthchecks URL: {'set' if cfg.hc_url else 'NOT SET'}")
     print(f"  FRITZ!Box login:  {cfg.fritz_user + ' (password set)' if cfg.fritz_user and cfg.fritz_password else 'NOT SET'}")
+    if cfg.auto_reboot_after > 0:
+        needs = "" if cfg.fritz_user and cfg.fritz_password else " (inactive: needs the FRITZ!Box login)"
+        print(f"  Automatic router restart: after {cfg.auto_reboot_after:g} min, at most {cfg.auto_reboot_max} per day{needs}")
+    else:
+        print("  Automatic router restart: off")
     print()
 
     def show(name: str, func) -> bool | None:
@@ -854,6 +1043,9 @@ def run_summary(cfg: Config, days: int) -> int:
     print(f"Monitoring since {period_start:%d.%m.%Y %H:%M} ({fmt_duration(span)})")
     print(f"Outages: {len(recent)}   Total downtime: {fmt_duration(downtime)}   "
           f"Availability: {100 * (1 - downtime / span):.3f} %")
+    restarted = [r for r in recent if r.get("auto_reboot_at")]
+    if restarted:
+        print(f"Automatic router restarts: {len(restarted)}")
     if recent:
         print()
         print(f"{'Start':<18}{'Duration':<14}Verdict")

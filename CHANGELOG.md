@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.0 (2026-12-21)
+
+- Added: optional automatic FRITZ!Box restart when the router reports it's online but nothing gets through (`AUTO_REBOOT_AFTER`, off by default), with a limit per outage and per day, and a minimum router uptime.
+- Fixed: an outage that a router restart ended was reported as "FRITZ!Box restarted". It's now judged by what failed before the restart and marked "fixed by router restart".
+- Fixed: reports take the router's events from the local archive, so events from before a restart are included.
+- `check` shows the restart setting; `summary` counts automatic restarts.
+
 ## 1.0.0 (2026-12-17)
 
 First public release.

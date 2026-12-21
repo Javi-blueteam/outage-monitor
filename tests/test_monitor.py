@@ -41,6 +41,8 @@ class World:
         self.conn_since = start - timedelta(hours=1)
         self.router_connected = True
         self.events = [(start - timedelta(hours=2), "17.12.26 10:39:00 Internet connection established successfully.")]
+        self.schedule = []
+        self.reboots = []
         mod.now = lambda: self.t
         mod.mono = lambda: self.m
         mod.ping = lambda host, family="": self.state["router"] if host == "192.168.178.1" else False
@@ -77,19 +79,57 @@ class World:
                 raise OSError("unreachable")
             return list(reversed(world.events))  # newest first, like the box
 
+        def reboot():
+            world.reboots.append(world.t)
+            world.simulate_restart()
+
         monitor.fritz.snapshot = snapshot
         monitor.fritz.events = events
+        monitor.fritz.reboot = reboot
 
     def run(self, monitor, seconds):
         for _ in range(int(seconds // 10)):
             monitor.tick()
             self.t += timedelta(seconds=10)
             self.m += 10
+            for item in [i for i in self.schedule if i[0] <= self.t]:
+                self.schedule.remove(item)
+                item[1]()
+
+    def event(self, text):
+        self.events.append((self.t, f"{self.t:%d.%m.%y %H:%M:%S} {text}"))
+
+    def simulate_restart(self, down_for=150, internet_after=60):
+        """Router off now, back after down_for seconds, internet internet_after seconds later."""
+        begin = self.t
+
+        def off():
+            self.state["router"] = False
+            self.events = []  # a restart wipes the router's own log
+
+        def on():
+            self.state["router"] = True
+            self.router_boot = self.t
+            self.conn_since = self.t + timedelta(seconds=internet_after)
+            self.event("FRITZ!Box started")
+
+        def online():
+            self.state.update(ipv4=True, ipv6=True, dns=True)
+            self.router_connected = True
+
+        self.schedule += [
+            (begin, off),
+            (begin + timedelta(seconds=down_for), on),
+            (begin + timedelta(seconds=down_for + internet_after), online),
+        ]
 
 
-def scenario(name, setup):
+def scenario(name, setup, env=None):
     data_dir = Path(tempfile.mkdtemp())
     mod = load(data_dir)
+    for key in ("AUTO_REBOOT_AFTER", "AUTO_REBOOT_MAX_PER_DAY", "AUTO_REBOOT_MIN_UPTIME"):
+        os.environ.pop(key, None)
+    os.environ.update(env or {})
     start = datetime(2026, 12, 17, 12, 30, tzinfo=TZ)
     world = World(mod, start)
     cfg = mod.Config()
@@ -178,6 +218,79 @@ def flapping(world, monitor):
     world.run(monitor, 120)
 
 
+def manual_restart(world, monitor):
+    """Like 17 Dec: provider-side outage, ended 25 min in by a manual router restart."""
+    world.run(monitor, 300)
+    world.state.update(ipv4=False, ipv6=False, dns=False)
+    world.run(monitor, 600)
+    world.event("DS-Lite internet connection failed: Reason for error: 2, AFTR aftr.example.net cannot be resolved")
+    world.run(monitor, 900)  # the 10-minute archive run saves that event
+    world.simulate_restart()
+    world.run(monitor, 400)
+
+
+def auto_restart(world, monitor):
+    world.run(monitor, 300)
+    world.state.update(ipv4=False, ipv6=False, dns=False)
+    world.event("DS-Lite internet connection failed: Reason for error: 2")
+    world.run(monitor, 3600)  # would have lasted an hour without the restart
+
+
+def line_down_no_restart(world, monitor):
+    world.run(monitor, 120)
+    world.state.update(ipv4=False, ipv6=False, dns=False)
+    world.router_connected = False
+    world.run(monitor, 1500)
+    world.router_connected = True
+    world.conn_since = world.t
+    world.state.update(ipv4=True, ipv6=True, dns=True)
+    world.run(monitor, 120)
+
+
+def daily_limit(world, monitor):
+    world.run(monitor, 300)
+    world.state.update(ipv4=False, ipv6=False, dns=False)
+    world.run(monitor, 1200)  # restarted after 15 min, back soon after
+    world.run(monitor, 3000)  # 50 min fine, so the router uptime rule doesn't apply
+    world.state.update(ipv4=False, ipv6=False, dns=False)
+    world.run(monitor, 1500)
+    world.state.update(ipv4=True, ipv6=True, dns=True)
+    world.run(monitor, 120)
+
+
+def run_restart_scenarios():
+    _, world, _, recs, d = scenario("manual restart during a provider outage", manual_restart)
+    assert len(recs) == 1, recs
+    assert recs[0]["verdict"] == "Connection stuck beyond your router, fixed by router restart", recs[0]["verdict"]
+    assert any("DS-Lite internet connection failed" in e for e in recs[0]["events"]), recs[0]["events"]
+    assert any("FRITZ!Box started" in e for e in recs[0]["events"]), recs[0]["events"]
+    assert not world.reboots
+    print("  " + recs[0]["explanation"])
+
+    auto = {"AUTO_REBOOT_AFTER": "15"}
+    _, world, _, recs, d = scenario("automatic restart", auto_restart, auto)
+    assert len(world.reboots) == 1, world.reboots
+    after = (world.reboots[0] - datetime.fromisoformat(recs[0]["start"])).total_seconds()
+    assert 900 <= after <= 960, after
+    assert recs[0]["auto_reboot_at"] and recs[0]["verdict"].endswith("fixed by router restart"), recs[0]
+    assert any("DS-Lite internet connection failed" in e for e in recs[0]["events"]), recs[0]["events"]
+    report = (d / "incidents.log").read_text()
+    assert "Restarted automatically at" in report and "restarted automatically at" in report
+    print(f"  restarted {after:.0f} s into the outage, which lasted {recs[0]['duration_s']} s")
+    print("\n--- report with automatic restart ---")
+    print(report.split("=" * 78)[0])
+
+    _, world, _, recs, d = scenario("line down: no restart", line_down_no_restart, auto)
+    assert not world.reboots
+    assert recs[0]["verdict"] == "Internet connection dropped (line or provider)", recs[0]["verdict"]
+    assert "Not restarted automatically: the router itself reports" in (d / "incidents.log").read_text()
+
+    _, world, _, recs, d = scenario("daily limit", daily_limit, {**auto, "AUTO_REBOOT_MAX_PER_DAY": "1"})
+    assert len(world.reboots) == 1 and len(recs) == 2, (world.reboots, recs)
+    assert recs[1]["verdict"] == "Provider network beyond your router", recs[1]["verdict"]
+    assert "already 1 automatic restart(s) in the last 24 hours" in (d / "incidents.log").read_text()
+
+
 if __name__ == "__main__":
     mod, world, monitor, recs, data_dir = scenario("provider outage", provider_outage)
     assert len(recs) == 1 and recs[0]["verdict"] == "Provider network beyond your router", recs
@@ -217,7 +330,9 @@ if __name__ == "__main__":
     assert len(recs) == 1, recs
     print("  intervals:", recs[0]["intervals"]["ipv4"])
 
-    # summary command on the provider-outage data
+    run_restart_scenarios()
+
+    # summary command on the last scenario's data
     print("\n--- summary ---")
     mod.now = lambda: datetime(2026, 12, 17, 13, 30, tzinfo=TZ)
     mod.run_summary(mod.Config(), 30)
