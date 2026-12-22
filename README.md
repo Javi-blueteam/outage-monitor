@@ -1,7 +1,5 @@
 # outage-monitor
 
-[![tests](https://github.com/<your-username>/outage-monitor/actions/workflows/tests.yml/badge.svg)](https://github.com/<your-username>/outage-monitor/actions/workflows/tests.yml)
-
 When your home internet drops, outage-monitor tells you, records it, and works out where it broke: your router, your home network, or your provider. When the connection is back, it emails you a report with the evidence. You can attach that report to a fault report.
 
 It was built for a FRITZ!Box on a DS-Lite cable connection, where the router's event log is erased by every restart and "the internet is down" is hard to pin down. Without a FRITZ!Box it works with any router, with less detailed verdicts.
@@ -117,7 +115,7 @@ As root on that machine:
 
 ```bash
 apt update && apt install -y git
-git clone https://github.com/<your-username>/outage-monitor.git
+git clone https://github.com/Javi-blueteam/outage-monitor.git
 cd outage-monitor
 bash install.sh
 nano /etc/outage-monitor.env          # Ping URL, router login, time zone
