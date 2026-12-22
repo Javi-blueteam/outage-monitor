@@ -43,6 +43,9 @@ class World:
         self.events = [(start - timedelta(hours=2), "17.12.26 10:39:00 Internet connection established successfully.")]
         self.schedule = []
         self.reboots = []
+        self.unc = 0                 # uncorrectable cable errors the fake router reports
+        self.support_seconds = 60    # how long saving support data takes (None: never finishes)
+        self.support_calls = []
         mod.now = lambda: self.t
         mod.mono = lambda: self.m
         mod.ping = lambda host, family="": self.state["router"] if host == "192.168.178.1" else False
@@ -86,6 +89,15 @@ class World:
         monitor.fritz.snapshot = snapshot
         monitor.fritz.events = events
         monitor.fritz.reboot = reboot
+        monitor.web = FakeWeb(world)
+        monitor.make_web = lambda: FakeWeb(world)
+
+        def start_thread(target):
+            # run the background job when the simulated time says it is finished
+            if world.support_seconds is not None:
+                world.schedule.append((world.t + timedelta(seconds=world.support_seconds), target))
+
+        monitor.start_thread = start_thread
 
     def run(self, monitor, seconds):
         for _ in range(int(seconds // 10)):
@@ -124,10 +136,41 @@ class World:
         ]
 
 
+class FakeWeb:
+    """The web interface part: cable channels and support data."""
+
+    def __init__(self, world):
+        self.world = world
+
+    def docsis(self):
+        w = self.world
+        if not w.state["router"]:
+            raise OSError("unreachable")
+        up = int((w.t - w.router_boot).total_seconds())
+        ds30 = [{"id": i, "freq": str(570 + 8 * i), "pwr": 6.0 + i / 10, "mse": -40.4, "corr": up // 60 + i,
+                 "unc": w.unc if i == 5 else 0, "mod": "256QAM"} for i in range(1, 9)]
+        ds31 = [{"id": 33, "freq": "134 - 325", "pwr": 5.4, "mer": 42.0, "mod": "4096QAM"}]
+        us30 = [{"id": i, "freq": str(30 + 7 * i), "pwr": 44.6, "mod": "64QAM"} for i in range(1, 5)]
+        us31 = [{"id": 5, "freq": "48.025 - 64.825", "pwr": 36.5, "mod": "256QAM"}]
+        return {"ds30": ds30, "ds31": ds31, "us30": us30, "us31": us31}
+
+    def support_data(self, path):
+        self.world.support_calls.append(self.world.t)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        import gzip
+        with gzip.open(path, "wb") as handle:
+            handle.write(b"##### BEGIN SECTION Support_Data\nfake\n")
+        return 4_000_000
+
+    def logout(self):
+        pass
+
+
 def scenario(name, setup, env=None):
     data_dir = Path(tempfile.mkdtemp())
     mod = load(data_dir)
-    for key in ("AUTO_REBOOT_AFTER", "AUTO_REBOOT_MAX_PER_DAY", "AUTO_REBOOT_MIN_UPTIME"):
+    for key in ("AUTO_REBOOT_AFTER", "AUTO_REBOOT_MAX_PER_DAY", "AUTO_REBOOT_MIN_UPTIME",
+                "DOCSIS_INTERVAL", "SUPPORT_DATA_AFTER", "SUPPORT_DATA_KEEP"):
         os.environ.pop(key, None)
     os.environ.update(env or {})
     start = datetime(2026, 12, 17, 12, 30, tzinfo=TZ)
@@ -258,6 +301,81 @@ def daily_limit(world, monitor):
     world.run(monitor, 120)
 
 
+def outage_with_extras(world, monitor):
+    world.run(monitor, 310)
+    world.state.update(ipv4=False, ipv6=False, dns=False)
+    world.event("DNS disruption detected; name resolution will now take place via public DNS servers.")
+    world.run(monitor, 3600)
+
+
+def outage_with_cable_errors(world, monitor):
+    world.run(monitor, 310)
+    world.state.update(ipv4=False, ipv6=False, dns=False)
+    world.run(monitor, 400)
+    world.unc = 57
+    world.run(monitor, 500)
+    world.state.update(ipv4=True, ipv6=True, dns=True)
+    world.run(monitor, 300)
+
+
+def run_extras_scenarios():
+    extras = {"AUTO_REBOOT_AFTER": "8", "SUPPORT_DATA_AFTER": "5", "DOCSIS_INTERVAL": "300"}
+    _, world, _, recs, d = scenario("support data and cable counters", outage_with_extras, extras)
+    start = datetime.fromisoformat(recs[0]["start"])
+    assert len(recs) == 1 and len(world.reboots) == 1, (recs, world.reboots)
+    support_at = (datetime.fromisoformat(recs[0]["support_data"]["started"]) - start).total_seconds()
+    reboot_at = (world.reboots[0] - start).total_seconds()
+    assert 300 <= support_at <= 320, support_at
+    assert world.support_calls[0] < world.reboots[0]  # finished before the restart
+    assert 480 <= reboot_at <= 540, reboot_at
+    assert recs[0]["support_data"]["size"] == 4_000_000 and not recs[0]["support_data"]["error"], recs[0]["support_data"]
+    assert Path(recs[0]["support_data"]["path"]).exists()
+    docsis = recs[0]["docsis"]
+    assert all(docsis[k] for k in ("docsis_before", "docsis_start", "docsis_before_reboot", "docsis_end")), docsis
+    assert datetime.fromisoformat(docsis["docsis_before"]["time"]) < start
+    report = (d / "incidents.log").read_text()
+    flat = " ".join(report.split())  # the report wraps long lines
+    for text in ("Support data saved at", "Cable signal (DOCSIS", "the cable signal looked clean",
+                 "Just before the automatic restart", "counters were reset in between (router restart)"):
+        assert text in flat, text
+    logged = (d / "docsis.jsonl").read_text().splitlines()
+    assert len(logged) >= 8, len(logged)
+    print(f"  support data {support_at:.0f} s in, restart {reboot_at:.0f} s in, {len(logged)} cable readings logged")
+    print("\n--- report with support data and cable counters ---")
+    print(report.split("=" * 78)[0])
+
+    late = {"AUTO_REBOOT_AFTER": "8", "SUPPORT_DATA_AFTER": "10", "DOCSIS_INTERVAL": "300"}
+
+    def slow(world, monitor):
+        world.support_seconds = 90
+        outage_with_extras(world, monitor)
+
+    _, world, _, recs, d = scenario("support data due after the restart time", slow, late)
+    start = datetime.fromisoformat(recs[0]["start"])
+    support_at = (datetime.fromisoformat(recs[0]["support_data"]["started"]) - start).total_seconds()
+    reboot_at = (world.reboots[0] - start).total_seconds()
+    assert 480 <= support_at <= 500, support_at  # started when the restart was due
+    assert support_at + 90 <= reboot_at <= support_at + 90 + 70, (support_at, reboot_at)  # restart waited
+    print(f"  support data {support_at:.0f} s in (took 90 s), restart {reboot_at:.0f} s in")
+
+    def stuck(world, monitor):
+        world.support_seconds = None
+        outage_with_extras(world, monitor)
+
+    _, world, _, recs, d = scenario("support data never finishes", stuck, extras)
+    start = datetime.fromisoformat(recs[0]["start"])
+    reboot_at = (world.reboots[0] - start).total_seconds()
+    assert 600 <= reboot_at <= 680, reboot_at  # waited 5 minutes at most
+    assert "Support data still being saved when the outage ended" in (d / "incidents.log").read_text()
+    print(f"  restart went ahead {reboot_at:.0f} s in")
+
+    _, world, _, recs, d = scenario("cable errors during the outage", outage_with_cable_errors, {"DOCSIS_INTERVAL": "300"})
+    report = " ".join((d / "incidents.log").read_text().split())
+    assert "+57 uncorrectable (on channel 5)" in report, report
+    assert "the cable signal itself was disturbed" in report
+    assert not world.reboots and not world.support_calls
+
+
 def run_restart_scenarios():
     _, world, _, recs, d = scenario("manual restart during a provider outage", manual_restart)
     assert len(recs) == 1, recs
@@ -331,6 +449,7 @@ if __name__ == "__main__":
     print("  intervals:", recs[0]["intervals"]["ipv4"])
 
     run_restart_scenarios()
+    run_extras_scenarios()
 
     # summary command on the last scenario's data
     print("\n--- summary ---")

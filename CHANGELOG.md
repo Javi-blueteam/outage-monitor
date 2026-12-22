@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.0 (2026-12-22)
+
+- Added: saves the FRITZ!Box support data during an outage (`SUPPORT_DATA_AFTER`, off by default). An automatic restart waits for it, for 5 minutes at most.
+- Added: logs the cable counters of FRITZ!Box Cable models (`DOCSIS_INTERVAL`, off by default): every few minutes, when an outage is detected, before an automatic restart and afterwards. Reports get a "Cable signal" section.
+- Added: `outage-monitor docsis` and `outage-monitor supportdata` commands; `check` tests the web login and the cable counters.
+
 ## 1.1.0 (2026-12-21)
 
 - Added: optional automatic FRITZ!Box restart when the router reports it's online but nothing gets through (`AUTO_REBOOT_AFTER`, off by default), with a limit per outage and per day, and a minimum router uptime.

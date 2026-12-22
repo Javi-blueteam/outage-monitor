@@ -14,6 +14,7 @@ It was built for a FRITZ!Box on a DS-Lite cable connection, where the router's e
 - **Asks the FRITZ!Box what it saw** (connection status, uptime, event log) over TR-064, and archives the router's event log so a restart can't erase it.
 - **Keeps a history:** `outage-monitor summary` lists every outage with its duration, cause and your overall availability.
 - **Can restart the FRITZ!Box for you (optional):** when the router says it's online but nothing gets through for a set time, the monitor restarts it, with limits so it can't restart in a loop.
+- **Collects evidence for FRITZ! support (optional):** saves the router's support data during an outage, before any restart, and logs the cable counters on FRITZ!Box Cable models.
 - **Small:** one Python file and about 40 MB of RAM. No open ports or port forwarding, so it works on DS-Lite and other setups without a public IPv4 address.
 
 ## How it works
@@ -160,8 +161,22 @@ If the router itself reports its line or connection as down, the monitor doesn't
 
 Things to know before turning it on:
 - Your whole home network (Wi-Fi, LAN, phones) is down for about 3 minutes while the router restarts.
-- A restart also erases the router's internal diagnostics. If you want to send them to FRITZ! support, save the support data at `http://fritz.box/support.lua` during an outage, before the restart. Set a longer delay, for example 20 minutes, to give yourself time.
+- A restart also erases the router's internal diagnostics. Turn on `SUPPORT_DATA_AFTER` (next section) and the monitor saves them first.
 - The monitor's FRITZ!Box user needs the "FRITZ!Box Settings" permission, which it already needs for the event log.
+
+## Support data and cable counters (optional)
+
+Two extras through the FRITZ!Box web interface, with the same login. Both are off by default.
+
+**Support data during an outage.** FRITZ! support asks for the router's support data, taken during or right after the fault and before any restart. Set `SUPPORT_DATA_AFTER=5` and the monitor saves it 5 minutes into every outage, gzipped, to `/var/lib/outage-monitor/supportdata/` (about 1 MB each, the last `SUPPORT_DATA_KEEP` files are kept). If the automatic restart is on, it waits until the support data is saved, but never more than 5 minutes. Pick a value a few minutes below `AUTO_REBOOT_AFTER`, for example 5 with a restart after 8. Test it once with `outage-monitor supportdata`; the router needs a minute or two to put it together.
+
+The support data holds private details about your network and devices. The files are readable by root only. Send them to FRITZ! support only, and don't post them publicly.
+
+**Cable counters (FRITZ!Box Cable models).** Set `DOCSIS_INTERVAL=300` and the monitor reads the cable channel table (Internet > Cable Information > Channels) every 5 minutes, when an outage is detected, just before an automatic restart and after the outage. Each reading goes to `docsis.jsonl`, and the report gets a "Cable signal" section: channel count, power levels, signal quality and how the corrected and uncorrectable error counters changed during the outage. Uncorrectable errors rising or channels disappearing point to the cable signal; clean counters while nothing gets through point past the cable modem. The router resets the counters when it restarts.
+
+`outage-monitor check` tests the web login and reads the cable counters once. `outage-monitor docsis` shows the channel table now and the last 12 logged readings.
+
+The monitor keeps one web session and reuses it, so the router's event log shows a login only now and then. Those login events are left out of the emailed report.
 
 ## Configuration
 
@@ -186,6 +201,9 @@ All settings are in `/etc/outage-monitor.env`.
 | `AUTO_REBOOT_AFTER` | `0` (off) | Minutes an outage must last before the FRITZ!Box is restarted (at least 5) |
 | `AUTO_REBOOT_MAX_PER_DAY` | `3` | Most automatic restarts in 24 hours |
 | `AUTO_REBOOT_MIN_UPTIME` | `30` | Minutes the router must have been running before it's restarted again |
+| `SUPPORT_DATA_AFTER` | `0` (off) | Minutes into an outage to save the FRITZ!Box support data |
+| `SUPPORT_DATA_KEEP` | `20` | How many support data files to keep |
+| `DOCSIS_INTERVAL` | `0` (off) | Seconds between cable counter readings (at least 60). Cable models only |
 
 ## Usage
 
@@ -193,6 +211,8 @@ All settings are in `/etc/outage-monitor.env`.
 outage-monitor summary        # outages in the last 30 days, total downtime, causes
 outage-monitor summary 7      # last 7 days
 outage-monitor check          # test everything once
+outage-monitor docsis         # cable channel table now, plus the last 12 logged readings
+outage-monitor supportdata    # save the FRITZ!Box support data now
 outage-monitor version
 ```
 
@@ -200,6 +220,9 @@ Files in `/var/lib/outage-monitor/`:
 - `incidents.log`: every report in full
 - `incidents.jsonl`: the same data, machine-readable
 - `fritzbox-events.log`: every FRITZ!Box event seen
+- `auto-restarts.log`: times of automatic restarts
+- `docsis.jsonl`: cable counter readings (if turned on)
+- `supportdata/`: support data saved during outages (if turned on)
 
 ## Privacy and security
 
@@ -207,7 +230,8 @@ Files in `/var/lib/outage-monitor/`:
 - **What stays local:** router events about your devices and logins (names, MAC and IP addresses) are left out of the emailed report and kept only on the monitor's machine.
 - **Passwords:** the router password is in `/etc/outage-monitor.env`, readable by root only. Use a dedicated FRITZ!Box user so you can revoke it any time.
 - **Root:** the service runs as root. Run it in a container or machine that does nothing else.
-- **Your router:** the monitor never changes anything on it. It reads status and the event log, and restarts the router only if you turn on the automatic restart.
+- **Your router:** the monitor never changes anything on it. It reads status, the event log and (if turned on) the cable counters and support data, and restarts the router only if you turn on the automatic restart.
+- **Support data** contains private details about your network. It stays in `supportdata/`, readable by root only.
 
 ## Limitations
 
@@ -215,6 +239,7 @@ Files in `/var/lib/outage-monitor/`:
 - The monitor sees your connection from one machine. If that machine's cable or switch fails, it reports "Router or home network not responding".
 - A "down" email followed by a "back up" email **without** a report means the monitor itself was offline (container, host or power), not necessarily your internet.
 - Router details need a FRITZ!Box. Other routers get basic mode.
+- The cable counters and support data use the FRITZ!Box web interface, which FRITZ! doesn't document and may change with an update. `outage-monitor check` shows whether they work on your box.
 - It was developed with a FRITZ!Box 6690 Cable on a DS-Lite connection. Other FRITZ!Box models use the same TR-064 interface but haven't been tested.
 
 ## Troubleshooting
@@ -225,6 +250,8 @@ Files in `/var/lib/outage-monitor/`:
 | TLS or SSL errors for the FRITZ!Box | Set `FRITZ_USE_TLS=false` |
 | `IPv6 internet FAILED` with "no global IPv6 address" | Turn on IPv6 for the machine (SLAAC on Proxmox) |
 | `healthchecks.io ping: FAILED` | Check the Ping URL, and that the machine can reach the internet over IPv4 |
+| `Web login: FAILED` | Same login as TR-064. With TLS errors, set `FRITZ_USE_TLS=false` |
+| `Cable counters: not available` | Not a cable model, or a FRITZ!OS version that shows the channel table differently |
 
 ## Updating
 
