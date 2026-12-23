@@ -39,7 +39,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-__version__ = "1.2.0"
+__version__ = "1.2.1"
 
 CONFIG_PATH =Path(os.environ.get("OUTAGE_MONITOR_CONFIG", "/etc/outage-monitor.env"))
 
@@ -70,8 +70,8 @@ DEFAULTS = {
     # Router events that say nothing about the internet connection and would put your
     # device names, MAC and IP addresses into the email. They stay in the local files.
     "REPORT_HIDE_EVENTS": (
-        r"network device|wi-?fi device|wlan device|login to the fritz!box|"
-        r"netzwerkger|wlan-ger|anmeldung an der fritz"
+        r"network device|wi-?fi device|wlan device|login to the fritz!box|login of user|"
+        r"logging in from|netzwerkger|wlan-ger|anmeldung an der fritz|anmeldung de"
     ),
 }
 
@@ -539,7 +539,7 @@ def parse_docsis(payload: dict) -> dict:
                 rows.append(row)
             sample[direction + kind[-2:]] = rows
     if not any(sample.get(key) for key in ("ds30", "ds31")):
-        raise ValueError("the cable channel table is empty")
+        raise WebError("the cable channel table is empty (cable not synchronized yet)")
     return sample
 
 
@@ -580,7 +580,8 @@ def describe_docsis(sample: dict | None) -> str:
     errors = []
     for key, label in (("ds30", "3.0"), ("ds31", "3.1")):
         if "corr" in t[key] or "unc" in t[key]:
-            errors.append(f"{label}: {t[key].get('corr', '?')} corrected / {t[key].get('unc', '?')} uncorrectable")
+            parts = [f"{t[key][f]} {name}" for f, name in (("corr", "corrected"), ("unc", "uncorrectable")) if f in t[key]]
+            errors.append(f"{label}: " + " / ".join(parts))
     text = f"{ds}; {us}"
     if errors:
         text += "; errors since router start " + ", ".join(errors)
@@ -951,6 +952,8 @@ def build_report(inc: dict, cfg: Config, baseline: str | None = None) -> str:
             out.append(f"  Support data not saved: {support['error']}")
         else:
             out.append(f"  Support data still being saved when the outage ended: {support['path']}")
+    elif inc.get("support_skipped"):
+        out.append(f"  Support data not saved: {inc['support_skipped']}")
 
     for key, label in (("trace4", "IPv4"), ("trace6", "IPv6")):
         trace = inc.get(key)
@@ -1100,7 +1103,8 @@ class Monitor:
             "reboot_at": None,
             "support": None,
             "docsis_before": next((r for r in reversed(self.docsis_recent)
-                                   if datetime.fromisoformat(r["time"]) < start), None),
+                                   if 0 < (start - datetime.fromisoformat(r["time"])).total_seconds()
+                                   <= max(2 * self.cfg.docsis_interval, 600)), None),
             "docsis_start": self.read_docsis("outage detected") if state["router"] == "ok" else None,
         }
         self.add_traces(state)
@@ -1154,6 +1158,7 @@ class Monitor:
             "ipv6_available": inc["ipv6_available"],
             "auto_reboot_at": inc["reboot_at"].isoformat(timespec="seconds") if inc.get("reboot_at") else None,
             "snapshot_before_reboot": inc.get("snapshot_before_reboot"),
+            "support_skipped": inc.get("support_skipped"),
             "support_data": support_record(inc.get("support")),
             "docsis": {key: inc.get(key) for key in DOCSIS_KEYS},
             "snapshot_start": inc["snapshot_start"],
@@ -1199,7 +1204,7 @@ class Monitor:
         running = (now() - inc["start"]).total_seconds()
         if running < cfg.auto_reboot_after * 60:
             return
-        if cfg.support_after > 0 and self.web is not None:
+        if cfg.support_after > 0 and self.web is not None and not inc["intervals"]["router"]:
             # The restart wipes what the support data would show: save it first.
             if inc.get("support") is None:
                 self.start_support_data(inc)
@@ -1256,6 +1261,11 @@ class Monitor:
         if self.cfg.support_after <= 0 or self.web is None or inc is None or inc.get("support") is not None:
             return
         if state["router"] != "ok":
+            return
+        if inc["intervals"]["router"]:
+            if not inc.get("support_skipped"):
+                inc["support_skipped"] = "the router restarted before it was due"
+                log("Not saving support data: the router restarted during this outage")
             return
         if (now() - inc["start"]).total_seconds() >= self.cfg.support_after * 60:
             self.start_support_data(inc)

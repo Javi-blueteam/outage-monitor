@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.1 (2026-12-23)
+
+- Fixed: cable counter logging switched itself off for good when it read the channel table while the cable was still synchronizing after a restart. An empty table now counts as a temporary failure.
+- Fixed: a cable reading from hours before an outage was shown as "the last reading before the outage". Only readings from up to 10 minutes before (or two intervals) are shown now.
+- Fixed: support data was saved after the router had restarted during the outage, so it showed the fresh state instead of the fault. It's skipped then, and the report says why.
+- The monitor's own web and app logins are left out of the emailed report. DOCSIS 3.1 error counters the router doesn't report are no longer shown as "?".
+
 ## 1.2.0 (2026-12-22)
 
 - Added: saves the FRITZ!Box support data during an outage (`SUPPORT_DATA_AFTER`, off by default). An automatic restart waits for it, for 5 minutes at most.

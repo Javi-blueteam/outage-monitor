@@ -2,6 +2,7 @@
 
 Run:  python3 tests/test_monitor.py
 """
+import re
 import importlib.util
 import json
 import os
@@ -376,6 +377,60 @@ def run_extras_scenarios():
     assert not world.reboots and not world.support_calls
 
 
+def restart_before_support_data(world, monitor):
+    """Like 20 Dec 22:35: the router restarts 4 minutes into the outage, before support data is due."""
+    world.run(monitor, 310)
+    world.state.update(ipv4=False, ipv6=False, dns=False)
+    world.run(monitor, 240)
+    world.simulate_restart(down_for=90, internet_after=120)  # internet back 3.5 min later
+    world.run(monitor, 900)
+
+
+def run_fixes_scenarios():
+    extras = {"AUTO_REBOOT_AFTER": "8", "SUPPORT_DATA_AFTER": "5", "DOCSIS_INTERVAL": "300"}
+    mod, world, monitor, recs, d = scenario("router restarted before support data was due",
+                                            restart_before_support_data, extras)
+    assert len(recs) == 1 and not world.support_calls and not world.reboots, (world.support_calls, world.reboots)
+    assert recs[0]["support_skipped"] == "the router restarted before it was due"
+    assert "Support data not saved: the router restarted before it was due" in (d / "incidents.log").read_text()
+
+    # An empty channel table (cable still synchronizing after a restart) must not switch logging off.
+    class Syncing(FakeWeb):
+        def docsis(self):
+            raise mod.WebError("the cable channel table is empty (cable not synchronized yet)")
+
+    monitor.web = Syncing(world)
+    assert monitor.read_docsis("test") is None and monitor.docsis_off is None
+    monitor.web = FakeWeb(world)
+    assert monitor.read_docsis("test") is not None
+    try:
+        mod.parse_docsis({"data": {"channelDs": {"docsis30": [], "docsis31": []}, "channelUs": {}}})
+        raise AssertionError("expected WebError")
+    except mod.WebError:
+        pass
+
+    # A reading from long before the outage isn't shown as "the last reading before it".
+    monitor.docsis_recent = [{"time": (world.t - timedelta(hours=2)).isoformat(), "why": "periodic",
+                              "sample": FakeWeb(world).docsis()}]
+    monitor.incident = None
+    world.state.update(ipv4=False, ipv6=False, dns=False)
+    world.run(monitor, 60)
+    assert monitor.incident is not None and monitor.incident["docsis_before"] is None
+
+    # The monitor's own logins stay out of the email.
+    pattern = mod.DEFAULTS["REPORT_HIDE_EVENTS"]
+    for line in ("Login of user outagemon to the FRITZ!Box user interface from the IP address 192.168.178.99.",
+                 "App belonging to user outagemon logging in from IP address 192.168.178.99.",
+                 "Anmeldung der Benutzerin outagemon an der FRITZ!Box-Benutzeroberfläche von IP-Adresse 192.168.178.99."):
+        assert re.search(pattern, line, re.I), line
+    for line in ("DNS disruption detected; name resolution will now take place via public DNS servers.",
+                 "Internet connection established successfully. IPv4 is used over DS-Lite."):
+        assert not re.search(pattern, line, re.I), line
+    sample = FakeWeb(world).docsis()
+    assert "?" not in mod.describe_docsis(sample), mod.describe_docsis(sample)
+    print("  restart before support data, empty channel table, stale reading, hidden logins: ok")
+
+
 def run_restart_scenarios():
     _, world, _, recs, d = scenario("manual restart during a provider outage", manual_restart)
     assert len(recs) == 1, recs
@@ -450,6 +505,7 @@ if __name__ == "__main__":
 
     run_restart_scenarios()
     run_extras_scenarios()
+    run_fixes_scenarios()
 
     # summary command on the last scenario's data
     print("\n--- summary ---")
