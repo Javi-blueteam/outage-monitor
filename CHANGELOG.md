@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.2 (2026-12-29)
+
+- Changed: `AUTO_REBOOT_AFTER` can now be as low as 2 minutes (was 5).
+- Fixed: an outage ended by a quick manual restart (for example a power cut less than a minute in) was reported as "Router or home network not responding". It's now reported as "fixed by router restart" when the router was still answering at the start of the outage.
+- The installer also links the command into `/usr/bin`, so it works in shells without `/usr/local/bin` in their path, such as the Proxmox console.
+
 ## 1.2.1 (2026-12-23)
 
 - Fixed: cable counter logging switched itself off for good when it read the channel table while the cable was still synchronizing after a restart. An empty table now counts as a temporary failure.

@@ -431,6 +431,21 @@ def run_fixes_scenarios():
     print("  restart before support data, empty channel table, stale reading, hidden logins: ok")
 
 
+def quick_power_cut(world, monitor):
+    """Like 28 Dec: stuck connection, and the router's power is cut about 40 seconds in."""
+    world.run(monitor, 300)
+    world.state.update(ipv4=False, ipv6=False, dns=False)
+    world.run(monitor, 40)
+    world.simulate_restart(down_for=90, internet_after=60)
+    world.run(monitor, 400)
+
+
+def fast_auto_restart(world, monitor):
+    world.run(monitor, 2000)
+    world.state.update(ipv4=False, ipv6=False, dns=False)
+    world.run(monitor, 1200)
+
+
 def run_restart_scenarios():
     _, world, _, recs, d = scenario("manual restart during a provider outage", manual_restart)
     assert len(recs) == 1, recs
@@ -439,6 +454,15 @@ def run_restart_scenarios():
     assert any("FRITZ!Box started" in e for e in recs[0]["events"]), recs[0]["events"]
     assert not world.reboots
     print("  " + recs[0]["explanation"])
+
+    _, world, _, recs, d = scenario("power cut 40 s into a stuck outage", quick_power_cut)
+    assert len(recs) == 1 and recs[0]["verdict"] == "Connection stuck beyond your router, fixed by router restart", recs[0]["verdict"]
+
+    _, world, _, recs, d = scenario("automatic restart after 2 minutes", fast_auto_restart,
+                                    {"AUTO_REBOOT_AFTER": "2", "AUTO_REBOOT_MIN_UPTIME": "5"})
+    after = (world.reboots[0] - datetime.fromisoformat(recs[0]["start"])).total_seconds()
+    assert len(world.reboots) == 1 and 120 <= after <= 180, (world.reboots, after)
+    print(f"  restarted {after:.0f} s into the outage")
 
     auto = {"AUTO_REBOOT_AFTER": "15"}
     _, world, _, recs, d = scenario("automatic restart", auto_restart, auto)

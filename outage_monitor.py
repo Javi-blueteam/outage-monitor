@@ -39,7 +39,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-__version__ = "1.2.1"
+__version__ = "1.2.2"
 
 CONFIG_PATH =Path(os.environ.get("OUTAGE_MONITOR_CONFIG", "/etc/outage-monitor.env"))
 
@@ -186,7 +186,7 @@ class Config:
         self.heartbeat_interval = float(values["HEARTBEAT_INTERVAL"])
         self.archive_interval = float(values["EVENT_ARCHIVE_INTERVAL"])
         after = float(values["AUTO_REBOOT_AFTER"] or 0)
-        self.auto_reboot_after = 0.0 if after <= 0 else max(5.0, after)  # never sooner than 5 min
+        self.auto_reboot_after = 0.0 if after <= 0 else max(2.0, after)  # never sooner than 2 min
         self.auto_reboot_max = int(values["AUTO_REBOOT_MAX_PER_DAY"] or 0)
         self.auto_reboot_min_uptime = float(values["AUTO_REBOOT_MIN_UPTIME"] or 0)
         docsis = float(values["DOCSIS_INTERVAL"] or 0)
@@ -738,9 +738,14 @@ def restart_during(inc: dict, at: datetime | None = None) -> datetime | None:
     if inc.get("reboot_at"):
         return inc["reboot_at"]
     router = inc["intervals"]["router"]
-    if not router or (router[0][0] - inc["start"]).total_seconds() <= 60:
-        return None  # the router was down from the start: it's part of the cause
+    if not router:
+        return None
     went_down = router[0][0]
+    answered_at_start = "connection_status" in (inc.get("snapshot_start") or {})
+    if (went_down - inc["start"]).total_seconds() <= 0 or (
+        (went_down - inc["start"]).total_seconds() <= 60 and not answered_at_start
+    ):
+        return None  # the router was down from the start: it's part of the cause
     s1 = inc.get("snapshot_end") or {}
     if "device_uptime" in s1:
         since = ((at or now()) - went_down).total_seconds()

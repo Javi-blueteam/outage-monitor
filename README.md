@@ -196,7 +196,7 @@ All settings are in `/etc/outage-monitor.env`.
 | `EVENT_ARCHIVE_INTERVAL` | `600` | Seconds between saves of the router's event log |
 | `DATA_DIR` | `/var/lib/outage-monitor` | Where history and reports are stored |
 | `REPORT_HIDE_EVENTS` | device and login events | Regular expression for router events left out of the email |
-| `AUTO_REBOOT_AFTER` | `0` (off) | Minutes an outage must last before the FRITZ!Box is restarted (at least 5) |
+| `AUTO_REBOOT_AFTER` | `0` (off) | Minutes an outage must last before the FRITZ!Box is restarted (at least 2) |
 | `AUTO_REBOOT_MAX_PER_DAY` | `3` | Most automatic restarts in 24 hours |
 | `AUTO_REBOOT_MIN_UPTIME` | `30` | Minutes the router must have been running before it's restarted again |
 | `SUPPORT_DATA_AFTER` | `0` (off) | Minutes into an outage to save the FRITZ!Box support data |
@@ -263,7 +263,7 @@ The installer keeps your settings and restarts the service.
 
 ```bash
 systemctl disable --now outage-monitor
-rm -rf /opt/outage-monitor /usr/local/bin/outage-monitor /etc/systemd/system/outage-monitor.service /etc/outage-monitor.env
+rm -rf /opt/outage-monitor /usr/local/bin/outage-monitor /usr/bin/outage-monitor /etc/systemd/system/outage-monitor.service /etc/outage-monitor.env
 systemctl daemon-reload
 rm -rf /var/lib/outage-monitor        # only if you don't need the history any more
 ```

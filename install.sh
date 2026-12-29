@@ -34,6 +34,8 @@ cat > /usr/local/bin/outage-monitor <<'EOF'
 exec /opt/outage-monitor/venv/bin/python /opt/outage-monitor/outage_monitor.py "$@"
 EOF
 chmod 755 /usr/local/bin/outage-monitor
+# also where shells without /usr/local/bin in their PATH find it (e.g. the Proxmox console)
+ln -sf /usr/local/bin/outage-monitor /usr/bin/outage-monitor
 
 install -d -m 700 /var/lib/outage-monitor
 
